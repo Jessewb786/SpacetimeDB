@@ -39,6 +39,8 @@ data class QueryRows(val tables: List<SingleTableRows>) {
     }
 }
 
+data class SubscribeSetResult(val querySetId: QuerySetId, val rows: QueryRows?, val error: String?)
+
 sealed class TableUpdateRows {
     data class PersistentTable(val rows: PersistentTableRows) : TableUpdateRows()
     data class EventTable(val rows: EventTableRows) : TableUpdateRows()

@@ -591,6 +591,15 @@ import spacetimedb.types.*
 class IdcOutboxHandle(private val conn: DbConnection) : TableWithPrimaryKey<IdcOutbox> {
     override val tableName: String get() = "idc_outbox"
 
+    init {
+        conn.clientCache.registerPrimaryKey(tableName) { bytes ->
+            val row = IdcOutbox.read(BsatnReader(bytes))
+            val writer = BsatnWriter()
+            writer.writeU64(row.id)
+            writer.toByteArray()
+        }
+    }
+
     override val count: Int get() = conn.clientCache.getTable(tableName)?.count ?: 0
 
     override fun iter(): Sequence<IdcOutbox> {
@@ -660,6 +669,15 @@ import spacetimedb.types.*
 class LoggedOutPlayerHandle(private val conn: DbConnection) : TableWithPrimaryKey<Player> {
     override val tableName: String get() = "logged_out_player"
 
+    init {
+        conn.clientCache.registerPrimaryKey(tableName) { bytes ->
+            val row = Player.read(BsatnReader(bytes))
+            val writer = BsatnWriter()
+            Identity.write(writer, row.identity)
+            writer.toByteArray()
+        }
+    }
+
     override val count: Int get() = conn.clientCache.getTable(tableName)?.count ?: 0
 
     override fun iter(): Sequence<Player> {
@@ -726,7 +744,7 @@ import kotlin.uuid.Uuid
 import spacetimedb.*
 import spacetimedb.types.*
 
-class MyPlayerHandle(private val conn: DbConnection) : TableWithPrimaryKey<Player> {
+class MyPlayerHandle(private val conn: DbConnection) : Table<Player> {
     override val tableName: String get() = "my_player"
 
     override val count: Int get() = conn.clientCache.getTable(tableName)?.count ?: 0
@@ -756,16 +774,6 @@ class MyPlayerHandle(private val conn: DbConnection) : TableWithPrimaryKey<Playe
 
     override fun removeOnDelete(id: CallbackId) = conn.table(tableName).removeOnDelete(id)
 
-    override fun onUpdate(callback: (EventContext<*>, Player, Player) -> Unit): CallbackId {
-        return conn.table(tableName).onUpdate { oldBytes, newBytes ->
-            val oldRow = Player.read(BsatnReader(oldBytes))
-            val newRow = Player.read(BsatnReader(newBytes))
-            callback(conn.makeEventContext(), oldRow, newRow)
-        }
-    }
-
-    override fun removeOnUpdate(id: CallbackId) = conn.table(tableName).removeOnUpdate(id)
-
 }
 
 class MyPlayerCols(tableName: String) : Cols<Player>(tableName) {
@@ -791,6 +799,15 @@ import spacetimedb.types.*
 
 class PersonHandle(private val conn: DbConnection) : TableWithPrimaryKey<Person> {
     override val tableName: String get() = "person"
+
+    init {
+        conn.clientCache.registerPrimaryKey(tableName) { bytes ->
+            val row = Person.read(BsatnReader(bytes))
+            val writer = BsatnWriter()
+            writer.writeU32(row.id)
+            writer.toByteArray()
+        }
+    }
 
     override val count: Int get() = conn.clientCache.getTable(tableName)?.count ?: 0
 
@@ -860,6 +877,15 @@ import spacetimedb.types.*
 class PlayerHandle(private val conn: DbConnection) : TableWithPrimaryKey<Player> {
     override val tableName: String get() = "player"
 
+    init {
+        conn.clientCache.registerPrimaryKey(tableName) { bytes ->
+            val row = Player.read(BsatnReader(bytes))
+            val writer = BsatnWriter()
+            Identity.write(writer, row.identity)
+            writer.toByteArray()
+        }
+    }
+
     override val count: Int get() = conn.clientCache.getTable(tableName)?.count ?: 0
 
     override fun iter(): Sequence<Player> {
@@ -926,7 +952,7 @@ import kotlin.uuid.Uuid
 import spacetimedb.*
 import spacetimedb.types.*
 
-class TestDHandle(private val conn: DbConnection) : TableWithPrimaryKey<TestD> {
+class TestDHandle(private val conn: DbConnection) : Table<TestD> {
     override val tableName: String get() = "test_d"
 
     override val count: Int get() = conn.clientCache.getTable(tableName)?.count ?: 0
@@ -956,16 +982,6 @@ class TestDHandle(private val conn: DbConnection) : TableWithPrimaryKey<TestD> {
 
     override fun removeOnDelete(id: CallbackId) = conn.table(tableName).removeOnDelete(id)
 
-    override fun onUpdate(callback: (EventContext<*>, TestD, TestD) -> Unit): CallbackId {
-        return conn.table(tableName).onUpdate { oldBytes, newBytes ->
-            val oldRow = TestD.read(BsatnReader(oldBytes))
-            val newRow = TestD.read(BsatnReader(newBytes))
-            callback(conn.makeEventContext(), oldRow, newRow)
-        }
-    }
-
-    override fun removeOnUpdate(id: CallbackId) = conn.table(tableName).removeOnUpdate(id)
-
 }
 
 class TestDCols(tableName: String) : Cols<TestD>(tableName) {
@@ -988,7 +1004,7 @@ import kotlin.uuid.Uuid
 import spacetimedb.*
 import spacetimedb.types.*
 
-class TestFHandle(private val conn: DbConnection) : TableWithPrimaryKey<TestFoobar> {
+class TestFHandle(private val conn: DbConnection) : Table<TestFoobar> {
     override val tableName: String get() = "test_f"
 
     override val count: Int get() = conn.clientCache.getTable(tableName)?.count ?: 0
@@ -1017,16 +1033,6 @@ class TestFHandle(private val conn: DbConnection) : TableWithPrimaryKey<TestFoob
     }
 
     override fun removeOnDelete(id: CallbackId) = conn.table(tableName).removeOnDelete(id)
-
-    override fun onUpdate(callback: (EventContext<*>, TestFoobar, TestFoobar) -> Unit): CallbackId {
-        return conn.table(tableName).onUpdate { oldBytes, newBytes ->
-            val oldRow = TestFoobar.read(BsatnReader(oldBytes))
-            val newRow = TestFoobar.read(BsatnReader(newBytes))
-            callback(conn.makeEventContext(), oldRow, newRow)
-        }
-    }
-
-    override fun removeOnUpdate(id: CallbackId) = conn.table(tableName).removeOnUpdate(id)
 
 }
 

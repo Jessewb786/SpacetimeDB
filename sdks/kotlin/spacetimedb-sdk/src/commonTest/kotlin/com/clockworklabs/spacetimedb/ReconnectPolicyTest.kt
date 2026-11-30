@@ -52,6 +52,8 @@ class ReconnectPolicyTest {
         assertEquals(500L, policy.delayForAttempt(0))
         assertEquals(500L, policy.delayForAttempt(1))
         assertEquals(500L, policy.delayForAttempt(5))
+        assertEquals(500L, policy.delayForAttempt(Int.MAX_VALUE))
+        assertEquals(30_000L, ReconnectPolicy(retryForever = true).delayForAttempt(Int.MAX_VALUE))
     }
 
     @Test

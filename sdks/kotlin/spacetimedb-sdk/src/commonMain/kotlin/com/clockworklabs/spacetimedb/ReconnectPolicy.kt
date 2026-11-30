@@ -7,12 +7,14 @@ package com.clockworklabs.spacetimedb
  * @property initialDelayMs Delay before the first retry (milliseconds).
  * @property maxDelayMs Upper bound on the delay between retries (milliseconds).
  * @property backoffMultiplier Factor by which the delay grows each attempt.
+ * @property retryForever Continue retrying until disconnected, ignoring [maxRetries].
  */
 data class ReconnectPolicy(
     val maxRetries: Int = 5,
     val initialDelayMs: Long = 1_000,
     val maxDelayMs: Long = 30_000,
     val backoffMultiplier: Double = 2.0,
+    val retryForever: Boolean = false,
 ) {
     init {
         require(maxRetries >= 0) { "maxRetries must be non-negative" }
@@ -24,7 +26,9 @@ data class ReconnectPolicy(
     internal fun delayForAttempt(attempt: Int): Long {
         var delay = initialDelayMs
         repeat(attempt) {
-            delay = (delay * backoffMultiplier).toLong().coerceAtMost(maxDelayMs)
+            val next = (delay * backoffMultiplier).toLong().coerceAtMost(maxDelayMs)
+            if (next == delay || next == maxDelayMs) return next
+            delay = next
         }
         return delay
     }

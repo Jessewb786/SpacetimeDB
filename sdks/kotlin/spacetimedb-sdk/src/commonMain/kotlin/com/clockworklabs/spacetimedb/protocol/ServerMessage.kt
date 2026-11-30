@@ -6,6 +6,7 @@ import com.clockworklabs.spacetimedb.Timestamp
 import com.clockworklabs.spacetimedb.bsatn.BsatnReader
 
 sealed class ServerMessage {
+    data class SubscribeBatchApplied(val requestId: UInt, val results: List<SubscribeSetResult>) : ServerMessage()
     data class InitialConnection(
         val identity: Identity,
         val connectionId: ConnectionId,
@@ -98,6 +99,17 @@ sealed class ServerMessage {
                     timestamp = Timestamp.read(reader),
                     totalHostExecutionDuration = TimeDuration.read(reader),
                     requestId = reader.readU32(),
+                )
+                8 -> SubscribeBatchApplied(
+                    requestId = reader.readU32(),
+                    results = reader.readArray { input ->
+                        val querySetId = QuerySetId.read(input)
+                        when (input.readTag().toInt()) {
+                            0 -> SubscribeSetResult(querySetId, QueryRows.read(input), null)
+                            1 -> SubscribeSetResult(querySetId, null, input.readString())
+                            else -> throw IllegalStateException("Invalid SubscribeSetOutcome tag")
+                        }
+                    },
                 )
                 else -> throw IllegalStateException("Unknown ServerMessage tag")
             }

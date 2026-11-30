@@ -93,6 +93,22 @@ declare_tests! {
 }
 
 #[test]
+fn kotlin_event_table_exposes_insert_only() {
+    let module = CompiledModule::compile("sdk-test-event-table", CompilationMode::Debug).extract_schema_blocking();
+    let files = generate(&module, &Kotlin { package_name: "spacetimedb" }, &CodegenOptions::default());
+    let event = files
+        .iter()
+        .find(|file| file.filename.ends_with("/tables/TestEvent.kt"))
+        .expect("generated event table");
+    assert!(event.code.contains(": EventTable<TestEvent>"));
+    assert!(event.code.contains("override fun onInsert("));
+    assert!(!event.code.contains("override fun onDelete("));
+    assert!(!event.code.contains("override fun onUpdate("));
+    assert!(!event.code.contains("override val count"));
+    assert!(!event.code.contains("override fun iter()"));
+}
+
+#[test]
 fn test_codegen_rust_module_bindings() {
     let module = compiled_module();
     let outfiles = generate_receiver_bindings(module, ReceiverLanguage::Rust, None)

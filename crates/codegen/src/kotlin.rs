@@ -281,23 +281,47 @@ impl Lang for Kotlin<'_> {
         print_file_header(out, &self.package_name, "tables");
 
         let row_type = type_ref_name(module, table.product_type_ref);
+        let product_def = module.typespace_for_generate()[table.product_type_ref].as_product().unwrap();
         let table_class_name = format!("{}Handle", table.accessor_name.deref().to_case(Case::Pascal));
         let accessor_pascal = table.accessor_name.deref().to_case(Case::Pascal);
 
-        let base = if table.is_event { "EventTable" } else { "TableWithPrimaryKey" };
+        let base = if table.is_event {
+            "EventTable"
+        } else if table.primary_key.is_some() {
+            "TableWithPrimaryKey"
+        } else {
+            "Table"
+        };
 
         writeln!(out, "class {table_class_name}(private val conn: DbConnection) : {base}<{row_type}> {{");
         writeln!(out, "    override val tableName: String get() = \"{}\"", table.name);
         writeln!(out);
-        writeln!(out, "    override val count: Int get() = conn.clientCache.getTable(tableName)?.count ?: 0");
-        writeln!(out);
-        writeln!(out, "    override fun iter(): Sequence<{row_type}> {{");
-        writeln!(out, "        val cache = conn.clientCache.getTable(tableName) ?: return emptySequence()");
-        writeln!(out, "        return cache.allRows().map {{ bytes ->");
-        writeln!(out, "            {row_type}.read(BsatnReader(bytes))");
-        writeln!(out, "        }}.asSequence()");
-        writeln!(out, "    }}");
-        writeln!(out);
+        if !table.is_event && let Some(primary_key) = table.primary_key {
+            let (field_name, field_type) = &product_def.elements[primary_key.idx()];
+            let field = field_name.deref().to_case(Case::Camel);
+            writeln!(out, "    init {{");
+            writeln!(out, "        conn.clientCache.registerPrimaryKey(tableName) {{ bytes ->");
+            writeln!(out, "            val row = {row_type}.read(BsatnReader(bytes))");
+            writeln!(out, "            val writer = BsatnWriter()");
+            out.indent(3);
+            write_bsatn_serialize_expr(module, out, &format!("row.{field}"), field_type);
+            out.dedent(3);
+            writeln!(out, "            writer.toByteArray()");
+            writeln!(out, "        }}");
+            writeln!(out, "    }}");
+            writeln!(out);
+        }
+        if !table.is_event {
+            writeln!(out, "    override val count: Int get() = conn.clientCache.getTable(tableName)?.count ?: 0");
+            writeln!(out);
+            writeln!(out, "    override fun iter(): Sequence<{row_type}> {{");
+            writeln!(out, "        val cache = conn.clientCache.getTable(tableName) ?: return emptySequence()");
+            writeln!(out, "        return cache.allRows().map {{ bytes ->");
+            writeln!(out, "            {row_type}.read(BsatnReader(bytes))");
+            writeln!(out, "        }}.asSequence()");
+            writeln!(out, "    }}");
+            writeln!(out);
+        }
         writeln!(out, "    override fun onInsert(callback: (EventContext<*>, {row_type}) -> Unit): CallbackId {{");
         writeln!(out, "        return conn.table(tableName).onInsert {{ bytes ->");
         writeln!(out, "            val row = {row_type}.read(BsatnReader(bytes))");
@@ -307,17 +331,19 @@ impl Lang for Kotlin<'_> {
         writeln!(out);
         writeln!(out, "    override fun removeOnInsert(id: CallbackId) = conn.table(tableName).removeOnInsert(id)");
         writeln!(out);
-        writeln!(out, "    override fun onDelete(callback: (EventContext<*>, {row_type}) -> Unit): CallbackId {{");
-        writeln!(out, "        return conn.table(tableName).onDelete {{ bytes ->");
-        writeln!(out, "            val row = {row_type}.read(BsatnReader(bytes))");
-        writeln!(out, "            callback(conn.makeEventContext(), row)");
-        writeln!(out, "        }}");
-        writeln!(out, "    }}");
-        writeln!(out);
-        writeln!(out, "    override fun removeOnDelete(id: CallbackId) = conn.table(tableName).removeOnDelete(id)");
-        writeln!(out);
-
         if !table.is_event {
+            writeln!(out, "    override fun onDelete(callback: (EventContext<*>, {row_type}) -> Unit): CallbackId {{");
+            writeln!(out, "        return conn.table(tableName).onDelete {{ bytes ->");
+            writeln!(out, "            val row = {row_type}.read(BsatnReader(bytes))");
+            writeln!(out, "            callback(conn.makeEventContext(), row)");
+            writeln!(out, "        }}");
+            writeln!(out, "    }}");
+            writeln!(out);
+            writeln!(out, "    override fun removeOnDelete(id: CallbackId) = conn.table(tableName).removeOnDelete(id)");
+            writeln!(out);
+        }
+
+        if !table.is_event && table.primary_key.is_some() {
             writeln!(out, "    override fun onUpdate(callback: (EventContext<*>, {row_type}, {row_type}) -> Unit): CallbackId {{");
             writeln!(out, "        return conn.table(tableName).onUpdate {{ oldBytes, newBytes ->");
             writeln!(out, "            val oldRow = {row_type}.read(BsatnReader(oldBytes))");
@@ -339,7 +365,6 @@ impl Lang for Kotlin<'_> {
 
         // Generate typed column accessors
         let cols_name = format!("{}Cols", accessor_pascal);
-        let product_def = module.typespace_for_generate()[table.product_type_ref].as_product().unwrap();
         writeln!(out, "class {cols_name}(tableName: String) : Cols<{row_type}>(tableName) {{");
         for (field_name, field_type) in &product_def.elements {
             let camel = field_name.deref().to_case(Case::Camel);

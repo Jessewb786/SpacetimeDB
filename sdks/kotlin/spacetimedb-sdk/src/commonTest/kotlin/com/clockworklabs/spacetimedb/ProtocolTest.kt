@@ -12,6 +12,35 @@ import kotlin.test.assertTrue
 class ProtocolTest {
 
     @Test
+    fun subscriptionBatchWireFormat() {
+        val message = ClientMessage.SubscribeBatch(7u, listOf(
+            ClientMessage.SubscribeSet(QuerySetId(8u), listOf("SELECT * FROM items")),
+            ClientMessage.SubscribeSet(QuerySetId(9u), listOf("SELECT * FROM events")),
+        ))
+        val reader = BsatnReader(message.encode())
+        assertEquals(5, reader.readTag().toInt())
+        assertEquals(7u, reader.readU32())
+        val sets = reader.readArray { r -> r.readU32() to r.readArray { it.readString() } }
+        assertEquals(listOf(8u to listOf("SELECT * FROM items"), 9u to listOf("SELECT * FROM events")), sets)
+
+        val writer = BsatnWriter()
+        writer.writeTag(8u)
+        writer.writeU32(7u)
+        writer.writeU32(2u)
+        writer.writeU32(8u)
+        writer.writeTag(0u)
+        writer.writeU32(0u)
+        writer.writeU32(9u)
+        writer.writeTag(1u)
+        writer.writeString("invalid query")
+        val result = ServerMessage.decode(writer.toByteArray()) as ServerMessage.SubscribeBatchApplied
+        assertEquals(7u, result.requestId)
+        assertEquals(8u, result.results[0].querySetId.id)
+        assertEquals(emptyList(), result.results[0].rows?.tables)
+        assertEquals("invalid query", result.results[1].error)
+    }
+
+    @Test
     fun encodeSubscribeMessage() {
         val msg = ClientMessage.Subscribe(
             requestId = 1u,

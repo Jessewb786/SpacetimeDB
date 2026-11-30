@@ -61,7 +61,27 @@ DbConnectionBuilder.build()
 
 On unexpected disconnect with a `ReconnectPolicy`, the transport enters a
 `RECONNECTING` state and calls `attemptReconnect()` which retries with
-exponential backoff up to `maxRetries` times.
+exponential backoff up to `maxRetries` times. Subscription handles survive
+transient disconnections, and their queries are restored in a single atomic
+subscription batch when the connection returns. The new snapshot is reconciled
+with the old cache: unchanged rows do not fire callbacks, removed rows fire
+deletes, and primary-key replacements fire updates. `onApplied` fires after
+each successful restoration. A subscription may be cancelled during the
+outage; replay failures invoke its error and ended callbacks. Handles end and
+the cache is cleared on explicit disconnect or retry exhaustion.
+
+`onConnect` runs on the initial connection only; use `onAutomaticReconnect`
+to observe subsequent reconnections. The reconnect callback runs when the
+transport is re-established, before the subscription batch is applied; wait
+for `onApplied` to observe a restored subscription. The transport's
+`CONNECTED` state also does not imply that the cache has been reconciled.
+`onSubscriptionsRestored` fires after the replay and its row callbacks complete.
+Set `retryForever = true` to continue retrying with capped backoff until an
+explicit disconnect (a changed identity still terminates reconnection).
+Automatic reconnect requires a server supporting v2 `SubscribeBatch` (such as
+the matching fork). Pending requests are cancelled, not replayed; callers must
+handle uncertain outcomes of reducers and procedures already sent. Event rows
+are transient, so events missed while disconnected cannot be recovered.
 
 ### Wire Protocol
 
@@ -90,6 +110,11 @@ counting. This allows overlapping subscriptions to share rows without duplicates
 
 Transaction updates produce `TableOperation` events (Insert, Delete, Update,
 EventInsert) which drive the `TableHandle` callback system.
+Event rows bypass the cache and are delivered through insert callbacks only.
+For persistent tables and views with a primary key, generated handles
+register a key extractor so that a deleted row and its replacement are paired
+by primary key. Overlapping subscription references produce callbacks only
+when the row enters or leaves the cache.
 
 **New: Initial subscription data (SubscribeApplied) now fires `onInsert` callbacks**
 for each row, matching Rust/TypeScript SDK behavior. Previously initial rows
@@ -127,10 +152,10 @@ The SDK provides typed event contexts matching Rust SDK patterns:
 - `WebSocketTransport` runs on a `CoroutineScope(SupervisorJob() + Dispatchers.Default)`.
 - All `handleMessage` processing is serialized behind a `Mutex` to prevent
   concurrent cache mutation.
-- `atomicfu` atomics are used for transport-level flags (`idle`, `wantPong`,
-  `intentionalDisconnect`) that are read/written across coroutines.
-- User callbacks are wrapped in try-catch to prevent exceptions from crashing
-  the message processing loop.
+- Atomics and locks protect request registration, cache reads and callback
+  registration across threads.
+- Exceptions from row callbacks are reported through the disconnect callback;
+  a configured reconnect policy can then establish a new connection.
 
 ### Platform-Specific Code
 
@@ -148,8 +173,8 @@ the `Lang` trait and generates:
 
 - **Type files:** `data class` for products, `sealed class` for sums, `enum class` for plain enums
   — each with BSATN `read`/`write` companion methods
-- **Table files:** Typed handle classes implementing `TableWithPrimaryKey<TRow>` or `EventTable<TRow>`
-  with `iter()`, `find()`, `onInsert`/`onDelete`/`onUpdate` callbacks
+- **Table files:** Typed table handles with insert/delete callbacks, update
+  callbacks when a primary key is available, and insert-only event handles.
 - **Reducer files:** Args data class + `internal fun {name}Reducer(conn, args)`
 - **Procedure files:** Args data class + `internal fun {name}Procedure(conn, args, callback)`
 - **Global files:** `RemoteTables`, `RemoteReducers`, `RemoteProcedures`, `From` (typed query builder)
@@ -218,9 +243,8 @@ SPACETIMEDB_TEST=1 SPACETIMEDB_URI=ws://127.0.0.1:3000 SPACETIMEDB_MODULE=kotlin
    connection URI. Brotli is supported on JVM but not iOS; Gzip provides
    universal coverage.
 
-7. **Callback safety** — All user callbacks are wrapped in try-catch to prevent
-   exceptions from crashing the message processing coroutine. This matches the
-   Rust SDK's approach of deferring callback execution.
+7. **Callback safety** — Callback exceptions terminate the current connection
+   and are surfaced to its disconnect callback.
 
 8. **Subscription lifecycle** — Supports `PENDING`, `ACTIVE`, `ENDED`, and `CANCELLED`
    states. Unsubscribing before a subscription is applied (`PENDING -> CANCELLED`)

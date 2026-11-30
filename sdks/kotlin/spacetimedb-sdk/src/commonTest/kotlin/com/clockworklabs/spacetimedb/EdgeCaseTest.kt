@@ -3,6 +3,7 @@ package com.clockworklabs.spacetimedb
 import com.clockworklabs.spacetimedb.bsatn.BsatnReader
 import com.clockworklabs.spacetimedb.bsatn.BsatnWriter
 import com.clockworklabs.spacetimedb.protocol.*
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -15,6 +16,21 @@ import kotlin.test.assertTrue
  * URI handling, and subscription lifecycle — all offline, no server needed.
  */
 class EdgeCaseTest {
+
+    @Test
+    fun callsAfterDisconnectFailInsteadOfWaiting() {
+        runBlocking {
+            val connection = DbConnection.builder()
+                .withUri("ws://127.0.0.1:1")
+                .withModuleName("test")
+                .build()
+            connection.disconnect()
+            assertFailsWith<IllegalStateException> { connection.callReducer("test") }
+            assertFailsWith<IllegalStateException> { connection.callProcedure("test") }
+            assertFailsWith<IllegalStateException> { connection.oneOffQuery("SELECT * FROM test") }
+            assertFailsWith<IllegalStateException> { connection.subscriptionBuilder().subscribe("SELECT * FROM test") }
+        }
+    }
 
     // ──────────────── ReducerOutcome: All 4 variants ────────────────
 
@@ -209,8 +225,7 @@ class EdgeCaseTest {
     // ──────── Cache: Update detection edge cases ────────
 
     @Test
-    fun cacheUpdateDetectionDeleteAndInsertSameBytes() {
-        // When delete + insert have same content → Update
+    fun cacheDeleteAndInsertSameBytesDoesNotEmitAnUpdate() {
         val cache = ClientCache()
         cache.getOrCreateTable("t")
         val row = byteArrayOf(1, 2, 3)
@@ -220,8 +235,8 @@ class EdgeCaseTest {
             inserts = listOf(row),
             deletes = listOf(row),
         )
-        assertEquals(1, ops.size)
-        assertTrue(ops[0] is TableOperation.Update)
+        assertTrue(ops.isEmpty())
+        assertEquals(1, cache.getOrCreateTable("t").count)
     }
 
     @Test
@@ -357,29 +372,28 @@ class EdgeCaseTest {
     }
 
     @Test
-    fun doubleUnsubscribeIsSafe() {
+    fun unregisteredHandleUnsubscribeIsSafe() {
         val handle = SubscriptionHandle(
             connection = stubConnection(),
             onAppliedCallback = null,
             onErrorCallback = null,
         )
         handle.state = SubscriptionState.ACTIVE
-        handle.unsubscribe() // First: transitions to ENDED
-        assertTrue(handle.isEnded)
-        handle.unsubscribe() // Second: no-op, no crash
-        assertTrue(handle.isEnded)
+        handle.unsubscribe()
+        handle.unsubscribe()
+        assertTrue(handle.isActive)
     }
 
     @Test
-    fun unsubscribeOnPendingIsNoOp() {
+    fun unsubscribeOnUnregisteredPendingHandleIsNoOp() {
         val handle = SubscriptionHandle(
             connection = stubConnection(),
             onAppliedCallback = null,
             onErrorCallback = null,
         )
         assertEquals(SubscriptionState.PENDING, handle.state)
-        handle.unsubscribe() // Transitions to CANCELLED
-        assertEquals(SubscriptionState.CANCELLED, handle.state)
+        handle.unsubscribe()
+        assertEquals(SubscriptionState.PENDING, handle.state)
     }
 
     // ──────── URI scheme normalization ────────

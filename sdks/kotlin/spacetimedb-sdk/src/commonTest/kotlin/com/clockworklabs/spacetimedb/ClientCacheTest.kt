@@ -1,11 +1,119 @@
 package com.clockworklabs.spacetimedb
 
+import com.clockworklabs.spacetimedb.bsatn.BsatnRowList
+import com.clockworklabs.spacetimedb.bsatn.BsatnReader
+import com.clockworklabs.spacetimedb.bsatn.RowSizeHint
+import com.clockworklabs.spacetimedb.protocol.EventTableRows
+import com.clockworklabs.spacetimedb.protocol.PersistentTableRows
+import com.clockworklabs.spacetimedb.protocol.QueryRows
+import com.clockworklabs.spacetimedb.protocol.QuerySetId
+import com.clockworklabs.spacetimedb.protocol.QuerySetUpdate
+import com.clockworklabs.spacetimedb.protocol.RawIdentifier
+import com.clockworklabs.spacetimedb.protocol.SingleTableRows
+import com.clockworklabs.spacetimedb.protocol.TableUpdate
+import com.clockworklabs.spacetimedb.protocol.TableUpdateRows
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ClientCacheTest {
+
+    private fun rows(vararg rows: ByteArray): BsatnRowList =
+        BsatnRowList(RowSizeHint.FixedSize(2u), rows.fold(byteArrayOf()) { a, b -> a + b })
+
+    private fun update(name: String, querySet: UInt, rows: TableUpdateRows): QuerySetUpdate =
+        QuerySetUpdate(QuerySetId(querySet), listOf(TableUpdate(RawIdentifier(name), listOf(rows))))
+
+    @Test
+    fun changedRowsWithSamePrimaryKeyProduceOneUpdate() {
+        val cache = ClientCache()
+        val old = byteArrayOf(1, 10)
+        val new = byteArrayOf(1, 20)
+        cache.registerPrimaryKey("items") { it.copyOfRange(0, 1) }
+        cache.getOrCreateTable("items").insertRow(old)
+        val result = cache.applyTransactionUpdate(listOf(
+            update("items", 1u, TableUpdateRows.PersistentTable(PersistentTableRows(rows(new), rows(old))))
+        ))
+        assertEquals(1, result.size)
+        val operation = result.single() as TableOperation.Update
+        assertTrue(old.contentEquals(operation.oldRow))
+        assertTrue(new.contentEquals(operation.newRow))
+        assertEquals(1, cache.getTable("items")!!.count)
+    }
+
+    @Test
+    fun overlappingSubscriptionsEmitOnlyActualCacheChanges() {
+        val cache = ClientCache()
+        val old = byteArrayOf(1, 10)
+        val new = byteArrayOf(1, 20)
+        val initial = QueryRows(listOf(SingleTableRows(RawIdentifier("items"), rows(old))))
+        assertEquals(1, cache.applySubscribeRows(initial).size)
+        assertTrue(cache.applySubscribeRows(initial).isEmpty())
+        cache.registerPrimaryKey("items") { it.copyOfRange(0, 1) }
+        val result = cache.applyTransactionUpdate(listOf(
+            update("items", 1u, TableUpdateRows.PersistentTable(PersistentTableRows(rows(new), rows(old)))),
+            update("items", 2u, TableUpdateRows.PersistentTable(PersistentTableRows(rows(new), rows(old)))),
+        ))
+        assertEquals(1, result.size)
+        assertTrue(result.single() is TableOperation.Update)
+        val current = QueryRows(listOf(SingleTableRows(RawIdentifier("items"), rows(new))))
+        assertTrue(cache.applyUnsubscribeRows(current).isEmpty())
+        assertTrue(cache.applyUnsubscribeRows(current).single() is TableOperation.Delete)
+    }
+
+    @Test
+    fun repeatedEventsAreDeliveredWithoutCaching() {
+        val cache = ClientCache()
+        val row = byteArrayOf(1, 2)
+        val event = update("events", 1u, TableUpdateRows.EventTable(EventTableRows(rows(row, row))))
+        val result = cache.applyTransactionUpdate(listOf(event))
+        assertEquals(2, result.size)
+        assertTrue(result.all { it is TableOperation.EventInsert })
+        assertEquals(null, cache.getTable("events"))
+    }
+
+    @Test
+    fun differingPrimaryKeysRemainDeleteAndInsert() {
+        val cache = ClientCache()
+        val old = byteArrayOf(1, 10)
+        val new = byteArrayOf(2, 20)
+        cache.registerPrimaryKey("items") { it.copyOfRange(0, 1) }
+        cache.getOrCreateTable("items").insertRow(old)
+        val result = cache.applyTransactionUpdate(listOf(
+            update("items", 1u, TableUpdateRows.PersistentTable(PersistentTableRows(rows(new), rows(old))))
+        ))
+        assertEquals(2, result.size)
+        assertTrue(result[0] is TableOperation.Delete)
+        assertTrue(result[1] is TableOperation.Insert)
+    }
+
+    @Test
+    fun rowsWithoutPrimaryKeyRemainDeleteAndInsert() {
+        val cache = ClientCache()
+        val old = byteArrayOf(1, 10)
+        val new = byteArrayOf(1, 20)
+        cache.getOrCreateTable("items").insertRow(old)
+        val result = cache.applyTransactionUpdate(listOf(
+            update("items", 1u, TableUpdateRows.PersistentTable(PersistentTableRows(rows(new), rows(old))))
+        ))
+        assertEquals(2, result.size)
+        assertTrue(result[0] is TableOperation.Delete)
+        assertTrue(result[1] is TableOperation.Insert)
+    }
+
+    @Test
+    fun rowBoundariesAllowReadersToIgnoreTrailingColumns() {
+        val data = byteArrayOf(1, 11, 12, 2, 21, 22)
+        val lists = listOf(
+            BsatnRowList(RowSizeHint.FixedSize(3u), data),
+            BsatnRowList(RowSizeHint.RowOffsets(listOf(0uL, 3uL)), data),
+        )
+        for (list in lists) {
+            val knownColumns = list.decodeRows().map { BsatnReader(it).readU8().toInt() }
+            assertEquals(listOf(1, 2), knownColumns)
+        }
+    }
 
     @Test
     fun insertAndCount() {

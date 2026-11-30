@@ -37,6 +37,7 @@ class SubscriptionBuilder(private val connection: DbConnection) {
             onAppliedCallback = onAppliedCallback,
             onErrorCallback = onErrorCallback,
             onEndedCallback = onEndedCallback,
+            queries = allQueries,
         )
         connection.subscribe(allQueries, handle)
         return handle

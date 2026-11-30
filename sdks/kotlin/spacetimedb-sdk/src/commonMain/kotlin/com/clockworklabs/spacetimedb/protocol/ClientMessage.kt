@@ -3,6 +3,8 @@ package com.clockworklabs.spacetimedb.protocol
 import com.clockworklabs.spacetimedb.bsatn.BsatnWriter
 
 sealed class ClientMessage {
+    data class SubscribeSet(val querySetId: QuerySetId, val queryStrings: List<String>)
+    data class SubscribeBatch(val requestId: UInt, val sets: List<SubscribeSet>) : ClientMessage()
     data class Subscribe(
         val requestId: UInt,
         val querySetId: QuerySetId,
@@ -63,6 +65,14 @@ sealed class ClientMessage {
     fun encode(): ByteArray {
         val writer = BsatnWriter()
         when (this) {
+            is SubscribeBatch -> {
+                writer.writeTag(5u)
+                writer.writeU32(requestId)
+                writer.writeArray(sets) { w, set ->
+                    QuerySetId.write(w, set.querySetId)
+                    w.writeArray(set.queryStrings) { out, query -> out.writeString(query) }
+                }
+            }
             is Subscribe -> {
                 writer.writeTag(0u)
                 writer.writeU32(requestId)

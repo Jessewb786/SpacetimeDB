@@ -3,6 +3,7 @@ kotlin = "2.3.21"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version = "1.10.2" }
+kotlinx-atomicfu = { module = "org.jetbrains.kotlinx:atomicfu", version = "0.29.0" }
 ktor-bom = { module = "io.ktor:ktor-bom", version = "3.4.3" }
 ktor-client-core = { module = "io.ktor:ktor-client-core" }
 ktor-client-websockets = { module = "io.ktor:ktor-client-websockets" }

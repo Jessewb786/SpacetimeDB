@@ -14,6 +14,7 @@ import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.websocket.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.time.Duration.Companion.milliseconds
 
 private val HEX = "0123456789ABCDEF".toCharArray()
@@ -34,12 +36,15 @@ enum class ConnectionState {
     RECONNECTING,
 }
 
+internal class ReconnectIdentityChangedException : IllegalStateException("Reconnect returned a different identity")
+
 class WebSocketTransport(
     private val scope: CoroutineScope,
     private val onMessage: suspend (ServerMessage) -> Unit,
     private val onConnect: () -> Unit,
     private val onDisconnect: (Throwable?) -> Unit,
     private val onConnectError: (Throwable) -> Unit,
+    private val onReconnectEnded: () -> Unit = {},
     private val keepAliveIntervalMs: Long = 30_000L,
     private val reconnectPolicy: ReconnectPolicy? = null,
     private val compression: CompressionMode = CompressionMode.GZIP,
@@ -56,10 +61,12 @@ class WebSocketTransport(
     private val _state = MutableStateFlow(ConnectionState.DISCONNECTED)
     val state: StateFlow<ConnectionState> = _state
 
-    private val outboundQueue = Channel<ByteArray>(Channel.UNLIMITED)
+    private val outboundQueue = AtomicReference(Channel<ByteArray>(Channel.UNLIMITED))
+    private val reconnectToken = AtomicReference<String?>(null)
     private var session: DefaultClientWebSocketSession? = null
     private var connectJob: Job? = null
     private val intentionalDisconnect = AtomicBoolean(false)
+    private val sessionReady = AtomicBoolean(false)
 
     // Tracks whether any data has arrived since the last keep-alive check.
     // Used to send pings only when idle to avoid flooding the server.
@@ -69,39 +76,44 @@ class WebSocketTransport(
     fun connect(uri: String, moduleName: String, token: String?) {
         if (_state.value != ConnectionState.DISCONNECTED) return
         intentionalDisconnect.store(false)
+        reconnectToken.store(token)
         _state.value = ConnectionState.CONNECTING
 
         connectJob = scope.launch {
-            runConnection(uri, moduleName, token)
+            runConnection(uri, moduleName)
         }
     }
 
-    private suspend fun runConnection(uri: String, moduleName: String, token: String?) {
+    internal fun updateToken(token: String) {
+        reconnectToken.store(token)
+    }
+
+    internal fun markReady() {
+        sessionReady.store(true)
+    }
+
+    private suspend fun runConnection(uri: String, moduleName: String) {
+        var established = false
+        var error: Throwable? = null
         try {
-            connectSession(uri, moduleName, token)
-            // Session ended normally
-            if (!intentionalDisconnect.load() && reconnectPolicy != null) {
-                attemptReconnect(uri, moduleName, token)
-            } else {
-                _state.value = ConnectionState.DISCONNECTED
-                onDisconnect(null)
-            }
+            connectSession(uri, moduleName, reconnectToken.load()) { established = true }
         } catch (_: CancellationException) {
             _state.value = ConnectionState.DISCONNECTED
-            if (!intentionalDisconnect.load()) {
-                onDisconnect(null)
-            }
+            outboundQueue.load().close()
+            return
         } catch (e: Throwable) {
-            val previousState = _state.value
-            if (!intentionalDisconnect.load() && reconnectPolicy != null) {
-                attemptReconnect(uri, moduleName, token)
-            } else if (previousState == ConnectionState.CONNECTING) {
-                _state.value = ConnectionState.DISCONNECTED
-                onConnectError(e)
-            } else {
-                _state.value = ConnectionState.DISCONNECTED
-                onDisconnect(e)
-            }
+            error = e
+        }
+        if (intentionalDisconnect.load()) return
+        _state.value = if (reconnectPolicy != null) ConnectionState.RECONNECTING else ConnectionState.DISCONNECTED
+        outboundQueue.load().close()
+        if (established) {
+            onDisconnect(error)
+        } else {
+            onConnectError(error ?: IllegalStateException("Connection ended before it was established"))
+        }
+        if (reconnectPolicy != null) {
+            attemptReconnect(uri, moduleName, error)
         }
     }
 
@@ -125,7 +137,8 @@ class WebSocketTransport(
         return body.substring(valueStart, valueEnd)
     }
 
-    private suspend fun connectSession(uri: String, moduleName: String, token: String?) {
+    private suspend fun connectSession(uri: String, moduleName: String, token: String?, established: () -> Unit) {
+        sessionReady.store(false)
         val wsToken = if (token != null) exchangeToken(uri, token) else null
         val wsUri = buildWsUri(uri, moduleName, wsToken)
         client.webSocket(
@@ -138,27 +151,55 @@ class WebSocketTransport(
             idle.store(true)
             wantPong.store(false)
             _state.value = ConnectionState.CONNECTED
+            established()
             onConnect()
 
-            val sendJob = launch { processSendQueue() }
-            val receiveJob = launch { processIncoming() }
-
-            receiveJob.join()
-            sendJob.cancelAndJoin()
+            val queue = outboundQueue.load()
+            val completion = CompletableDeferred<Throwable?>()
+            val sendJob = launch {
+                try {
+                    processSendQueue(queue)
+                    completion.complete(null)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    completion.complete(error)
+                }
+            }
+            val receiveJob = launch {
+                try {
+                    processIncoming()
+                    completion.complete(null)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    completion.complete(error)
+                }
+            }
+            val error = try {
+                completion.await()
+            } finally {
+                sendJob.cancelAndJoin()
+                receiveJob.cancelAndJoin()
+            }
+            if (error != null) throw error
         }
     }
 
-    private suspend fun attemptReconnect(uri: String, moduleName: String, token: String?) {
+    private suspend fun attemptReconnect(uri: String, moduleName: String, initialError: Throwable?) {
         val policy = reconnectPolicy ?: return
         _state.value = ConnectionState.RECONNECTING
+        var lastError = initialError
 
-        for (attempt in 0 until policy.maxRetries) {
+        var attempt = 0
+        while (policy.retryForever || attempt < policy.maxRetries) {
             if (intentionalDisconnect.load()) {
                 _state.value = ConnectionState.DISCONNECTED
                 return
             }
 
             val delayMs = policy.delayForAttempt(attempt)
+            if (attempt < Int.MAX_VALUE) attempt++
             delay(delayMs.milliseconds)
 
             if (intentionalDisconnect.load()) {
@@ -166,44 +207,51 @@ class WebSocketTransport(
                 return
             }
 
+            outboundQueue.store(Channel(Channel.UNLIMITED))
+            var established = false
             try {
-                connectSession(uri, moduleName, token)
-                // If connectSession returns normally, the session ended cleanly.
-                // If we still want to reconnect (not intentionally), loop again.
-                if (intentionalDisconnect.load()) {
-                    _state.value = ConnectionState.DISCONNECTED
-                    return
-                }
-                _state.value = ConnectionState.RECONNECTING
+                connectSession(uri, moduleName, reconnectToken.load()) { established = true }
+                lastError = null
             } catch (_: CancellationException) {
                 _state.value = ConnectionState.DISCONNECTED
+                outboundQueue.load().close()
                 return
-            } catch (_: Throwable) {
-                // Connection attempt failed — continue to next retry
-                _state.value = ConnectionState.RECONNECTING
+            } catch (error: Throwable) {
+                lastError = error
             }
+            if (intentionalDisconnect.load()) return
+            _state.value = ConnectionState.RECONNECTING
+            outboundQueue.load().close()
+            if (established) onDisconnect(lastError)
+            if (lastError is ReconnectIdentityChangedException) break
+            if (sessionReady.load()) attempt = 0
         }
 
-        // Exhausted all retries
         _state.value = ConnectionState.DISCONNECTED
-        onDisconnect(null)
+        onReconnectEnded()
+        onConnectError(lastError ?: IllegalStateException("Reconnect attempts exhausted"))
     }
 
     fun disconnect() {
         intentionalDisconnect.store(true)
         connectJob?.cancel()
+        outboundQueue.load().close()
         session = null
         _state.value = ConnectionState.DISCONNECTED
         client.close()
     }
 
     fun send(message: ClientMessage) {
+        val queue = outboundQueue.load()
+        check(_state.value == ConnectionState.CONNECTING || _state.value == ConnectionState.CONNECTED) {
+            "Cannot send a request while the connection is ${_state.value}"
+        }
         val encoded = message.encode()
-        outboundQueue.trySend(encoded)
+        queue.trySend(encoded).getOrThrow()
     }
 
-    private suspend fun DefaultClientWebSocketSession.processSendQueue() {
-        for (bytes in outboundQueue) {
+    private suspend fun DefaultClientWebSocketSession.processSendQueue(queue: Channel<ByteArray>) {
+        for (bytes in queue) {
             send(Frame.Binary(true, bytes))
         }
     }
